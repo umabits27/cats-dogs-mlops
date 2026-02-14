@@ -1,0 +1,88 @@
+name: CD Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: Deploy to Kubernetes
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+    
+    - name: Set up kubectl
+      uses: azure/setup-kubectl@v3
+      with:
+        version: 'latest'
+    
+    - name: Configure kubectl
+      run: |
+        mkdir -p $HOME/.kube
+        echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > $HOME/.kube/config
+    
+    - name: Update deployment image
+      run: |
+        kubectl set image deployment/cats-dogs-deployment \
+          cats-dogs-classifier=${{ secrets.DOCKER_USERNAME }}/cats-dogs-classifier:latest \
+          --namespace=default
+    
+    - name: Wait for rollout
+      run: |
+        kubectl rollout status deployment/cats-dogs-deployment --namespace=default
+    
+    - name: Run smoke tests
+      run: |
+        # Get service endpoint
+        SERVICE_URL=$(kubectl get service cats-dogs-service -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+        
+        # Wait for service to be ready
+        sleep 30
+        
+        # Health check
+        curl -f http://${SERVICE_URL}:8000/health || exit 1
+        
+        echo "Smoke tests passed!"
+    
+    - name: Notify deployment status
+      if: always()
+      run: |
+        if [ $? -eq 0 ]; then
+          echo "Deployment successful!"
+        else
+          echo "Deployment failed!"
+          exit 1
+        fi
+
+  deploy-docker-compose:
+    name: Deploy with Docker Compose (Alternative)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+    
+    - name: Set up SSH
+      uses: webfactory/ssh-agent@v0.8.0
+      with:
+        ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+    
+    - name: Deploy to server
+      run: |
+        ssh -o StrictHostKeyChecking=no ${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }} << 'EOF'
+          cd ~/cats-dogs-mlops
+          git pull origin main
+          docker-compose pull
+          docker-compose up -d
+          docker-compose ps
+        EOF
+    
+    - name: Run smoke tests
+      run: |
+        sleep 30
+        curl -f http://${{ secrets.SERVER_HOST }}:8000/health || exit 1
+        echo "Smoke tests passed!"
